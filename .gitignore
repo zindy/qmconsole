@@ -1,0 +1,102 @@
+# ==========================================
+# C++ source build artifacts
+# ==========================================
+
+# Object files
+*.o
+*.obj
+
+# Libraries
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+
+# Executables
+*.exe
+*.out
+*.app
+
+# Precompiled headers
+*.gch
+*.pch
+
+# Debug symbols
+*.pdb
+*.ilk
+*.dSYM/
+
+# ==========================================
+# Build directories
+# ==========================================
+
+build/
+build-*/
+cmake-build-*/
+Debug/
+Release/
+out/
+bin/
+obj/
+
+# CMake generated files
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+#Makefile
+
+# ==========================================
+# Backups and temporary files
+# ==========================================
+
+*.bak
+*.old
+*.orig
+*.rej
+*.tmp
+*.temp
+*~
+.#*
+*.swp
+*.swo
+
+# ==========================================
+# VS Code
+# ==========================================
+
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+!.vscode/launch.json
+!.vscode/tasks.json
+
+# VS Code workspace files
+*.code-workspace
+
+# C/C++ extension cache
+.vscode/ipch/
+.vscode/.browse.VC.db*
+
+# ==========================================
+# Other IDEs
+# ==========================================
+
+.idea/
+*.sublime-workspace
+*.sublime-project
+
+# ==========================================
+# OS-generated files
+# ==========================================
+
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# ==========================================
+# Logs
+# ==========================================
+
+*.log
