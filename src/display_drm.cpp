@@ -539,13 +539,23 @@ void DrmDisplay::render(int gx, int gy, int gw, int gh) {
     if (dx0 >= dx1 || dy0 >= dy1) return;
 
     const bool identity_x = native_ || dst_w_ == fb_w_;
+    std::vector<uint32_t> dimmed_row;
+    if (dim_) dimmed_row.resize(static_cast<size_t>(dx1 - dx0));
     for (int dy = dy0; dy < dy1; ++dy) {
         const uint32_t* src =
             guest_.data() + static_cast<size_t>(ymap_[static_cast<size_t>(dy)]) * static_cast<size_t>(fb_w_);
         uint32_t* dst = reinterpret_cast<uint32_t*>(
                             screen_ + static_cast<size_t>(dst_y_ + dy) * screen_stride_) +
                         dst_x_;
-        if (identity_x) {
+        if (dim_) {
+            // Through a scratch row: the screen is write-only memory, so it is
+            // never read back to darken it in place.
+            for (int dx = dx0; dx < dx1; ++dx) {
+                const uint32_t p = src[xmap_[static_cast<size_t>(dx)]];
+                dimmed_row[static_cast<size_t>(dx - dx0)] = 0xFF000000u | ((p >> 2) & 0x003F3F3Fu);
+            }
+            std::memcpy(dst + dx0, dimmed_row.data(), dimmed_row.size() * sizeof(uint32_t));
+        } else if (identity_x) {
             // xmap_ is linear here (offset 0, or the viewport origin in 1:1).
             std::memcpy(dst + dx0, src + xmap_[static_cast<size_t>(dx0)],
                         static_cast<size_t>(dx1 - dx0) * 4);
@@ -621,6 +631,12 @@ void DrmDisplay::show_test_pattern() {
                     row.size() * sizeof(uint32_t));
     }
     flush(0, 0, win_w_, win_h_);
+}
+
+void DrmDisplay::set_dimmed(bool dimmed) {
+    if (dim_ == dimmed) return;
+    dim_ = dimmed;
+    if (screen_ && fb_w_ > 0 && fb_h_ > 0) render(0, 0, fb_w_, fb_h_);
 }
 
 void DrmDisplay::invalidate() {

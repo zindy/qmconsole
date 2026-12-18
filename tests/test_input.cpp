@@ -5,6 +5,7 @@
 // checked without a keyboard, a mouse or /dev/input.
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include <linux/input.h>
@@ -71,19 +72,245 @@ int main() {
         Rig r;
         r.key(KEY_LEFTSHIFT, 1);
         r.key(KEY_A, 1);
-        r.key(KEY_A, 2);  // autorepeat must be dropped
         r.key(KEY_A, 0);
         r.key(KEY_LEFTSHIFT, 0);
-        EXPECT(r.out.size() == 4, "press/release pairs only, autorepeat dropped");
+        EXPECT(r.out.size() == 4, "a press and a release are one event each");
         EXPECT(r.out.size() == 4 && r.out[0].keysym == 0xffe1 && r.out[0].down &&
-                   r.out[1].keysym == 'a' && r.out[1].down && !r.out[2].down &&
+                   r.out[1].keysym == 'A' && r.out[1].down && !r.out[2].down &&
                    r.out[3].keysym == 0xffe1 && !r.out[3].down,
-               "Shift+A order and states");
+               "Shift+A order and states (sends the uppercase keysym 'A')");
     }
     {
         Rig r;
         r.key(KEY_ENTER, 0);  // the Enter that started us is released after the grab
         EXPECT(r.out.empty(), "release of a key never seen down is not forwarded");
+    }
+
+    std::printf("== letters follow Shift and Caps Lock ==\n");
+    // QEMU compares a letter keysym's case with the Shift state and presses
+    // Caps Lock itself on a mismatch, so we must send the case that should appear.
+    {
+        Rig r;
+        r.key(KEY_A, 1);
+        r.key(KEY_A, 0);
+        EXPECT(r.out.size() == 2 && r.out[0].keysym == 'a' && r.out[1].keysym == 'a',
+               "plain A -> a");
+    }
+    {
+        Rig r;
+        r.key(KEY_RIGHTSHIFT, 1);
+        r.key(KEY_Z, 1);
+        r.key(KEY_Z, 0);
+        r.key(KEY_RIGHTSHIFT, 0);
+        EXPECT(r.out.size() == 4 && r.out[1].keysym == 'Z' && r.out[2].keysym == 'Z',
+               "Right-Shift + Z -> Z, and its release is Z too");
+    }
+    {
+        Rig r;  // Shift released BEFORE the letter: the letter must still release as 'A'
+        r.key(KEY_LEFTSHIFT, 1);
+        r.key(KEY_A, 1);
+        r.key(KEY_LEFTSHIFT, 0);
+        r.key(KEY_A, 0);
+        EXPECT(r.out.size() == 4 && r.out[1].keysym == 'A' && r.out[3].keysym == 'A' &&
+                   !r.out[3].down,
+               "releasing Shift first does not leave the letter stuck down");
+    }
+    {
+        Rig r;
+        r.key(KEY_CAPSLOCK, 1);
+        r.key(KEY_CAPSLOCK, 0);
+        EXPECT(r.out.size() == 2 && r.out[0].keysym == 0xffe5 && r.out[0].down && !r.out[1].down,
+               "Caps Lock itself is still forwarded to the guest");
+        r.out.clear();
+        r.key(KEY_A, 1);
+        r.key(KEY_A, 0);
+        EXPECT(r.out[0].keysym == 'A', "Caps Lock on: A -> A");
+        r.out.clear();
+        r.key(KEY_LEFTSHIFT, 1);
+        r.key(KEY_A, 1);
+        r.key(KEY_A, 0);
+        r.key(KEY_LEFTSHIFT, 0);
+        EXPECT(r.out[1].keysym == 'a', "Caps Lock on + Shift: A -> a");
+        r.out.clear();
+        r.key(KEY_CAPSLOCK, 1);
+        r.key(KEY_CAPSLOCK, 0);
+        r.out.clear();
+        r.key(KEY_A, 1);
+        EXPECT(r.out.size() == 1 && r.out[0].keysym == 'a', "Caps Lock toggled off again: A -> a");
+    }
+    {
+        Rig r;
+        r.in.set_caps_lock(true);  // as seeded from the keyboard's Caps Lock light
+        r.key(KEY_Q, 1);
+        EXPECT(r.out.size() == 1 && r.out[0].keysym == 'Q', "a lit Caps Lock LED at start is honoured");
+    }
+    {
+        Rig r;  // only letters change; Shift + digit / punctuation stay as they were
+        r.key(KEY_LEFTSHIFT, 1);
+        r.key(KEY_1, 1);
+        r.key(KEY_COMMA, 1);
+        r.key(KEY_SPACE, 1);
+        EXPECT(r.out.size() == 4 && r.out[1].keysym == '1' && r.out[2].keysym == ',' &&
+                   r.out[3].keysym == ' ',
+               "digits, punctuation and space are unchanged");
+    }
+    {
+        Rig r;
+        r.key(KEY_CAPSLOCK, 1);  // Caps on: digits still unaffected
+        r.key(KEY_5, 1);
+        EXPECT(r.out[1].keysym == '5', "Caps Lock does not touch digits");
+    }
+
+    std::printf("== key repeat ==\n");
+    // Nothing repeats on the guest side over VNC: QEMU forwards a key-down on
+    // an already-pressed key as typematic repeat, so the kernel's autorepeat
+    // must become further key-downs (and no key-up until the real release).
+    {
+        Rig r;
+        r.key(KEY_A, 1);
+        r.key(KEY_A, 2);
+        r.key(KEY_A, 2);
+        r.key(KEY_A, 0);
+        EXPECT(r.out.size() == 4 && r.out[1].down && r.out[2].down && !r.out[3].down &&
+                   r.out[1].keysym == 'a' && r.out[2].keysym == 'a',
+               "held key: press, repeated key-downs, then a single release");
+    }
+    {
+        Rig r;  // Shift let go while the letter is still held: the repeat stays 'A'
+        r.key(KEY_LEFTSHIFT, 1);
+        r.key(KEY_A, 1);
+        r.key(KEY_LEFTSHIFT, 0);
+        r.key(KEY_A, 2);
+        r.key(KEY_A, 0);
+        EXPECT(r.out.size() == 5 && r.out[3].keysym == 'A' && r.out[3].down &&
+                   r.out[4].keysym == 'A' && !r.out[4].down,
+               "repeat and release keep the keysym the key was pressed with");
+    }
+    {
+        Rig r;
+        r.key(KEY_LEFTSHIFT, 1);
+        r.key(KEY_LEFTSHIFT, 2);
+        r.key(KEY_RIGHTCTRL, 1);
+        r.key(KEY_RIGHTCTRL, 2);
+        r.key(KEY_LEFTALT, 1);
+        r.key(KEY_LEFTALT, 2);
+        r.key(KEY_LEFTMETA, 1);
+        r.key(KEY_LEFTMETA, 2);
+        EXPECT(r.out.size() == 4, "modifiers are not repeated");
+    }
+    {
+        Rig r;  // QEMU toggles Caps Lock on every key-down, so it must not repeat
+        r.key(KEY_CAPSLOCK, 1);
+        r.key(KEY_CAPSLOCK, 2);
+        r.key(KEY_CAPSLOCK, 2);
+        r.key(KEY_CAPSLOCK, 0);
+        r.key(KEY_NUMLOCK, 1);
+        r.key(KEY_NUMLOCK, 2);
+        r.key(KEY_NUMLOCK, 0);
+        EXPECT(r.out.size() == 4 && r.in.caps_lock(),
+               "Caps/Num Lock are not repeated, and Caps Lock toggles once");
+    }
+    {
+        Rig r;  // e.g. the Enter that launched us: we never saw it go down
+        r.key(KEY_ENTER, 2);
+        EXPECT(r.out.empty(), "a repeat for a key we did not see go down is dropped");
+    }
+    {
+        Rig r;
+        r.key(BTN_LEFT, 2);
+        r.feed(EV_REL, REL_X, 1);
+        r.feed(EV_REL, REL_WHEEL, 0);
+        EXPECT(r.out.empty(), "no repeat for mouse buttons");
+    }
+
+    std::printf("== end to end against a model of QEMU's lock-key sync ==\n");
+    // Mirrors do_key_event() in QEMU's ui/vnc.c: for a letter keysym, if the
+    // keysym's case disagrees with Shift (when Caps Lock is off) or agrees with
+    // it (when Caps Lock is on), QEMU presses Caps Lock itself first. What the
+    // guest then types is Shift XOR Caps Lock.
+    struct QemuModel {
+        bool shift = false, caps = false;  // the guest's modifier state
+        std::string typed;
+        void key(uint32_t sym, bool down) {
+            if (sym == 0xffe1 || sym == 0xffe2) { shift = down; return; }
+            if (sym == 0xffe5) { if (down) caps = !caps; return; }
+            if (!down || !((sym >= 'a' && sym <= 'z') || (sym >= 'A' && sym <= 'Z'))) return;
+            const bool uppercase = sym >= 'A' && sym <= 'Z';
+            if (caps) {
+                if (uppercase == shift) caps = false;
+            } else {
+                if (uppercase != shift) caps = true;
+            }
+            const char base = static_cast<char>((sym | 0x20));  // the lower-case letter
+            typed += (shift != caps) ? static_cast<char>(base - 32) : base;
+        }
+        void run(const std::vector<InputEvent>& evs) {
+            for (const InputEvent& e : evs)
+                if (e.type == InputEvent::Type::Key) key(e.keysym, e.down);
+        }
+    };
+    auto type_shift_a = [](Rig& r) {  // hold Shift, press and release A
+        r.key(KEY_LEFTSHIFT, 1);
+        r.key(KEY_A, 1);
+        r.key(KEY_A, 0);
+        r.key(KEY_LEFTSHIFT, 0);
+    };
+    {
+        Rig r;
+        type_shift_a(r);
+        QemuModel q;
+        q.run(r.out);
+        EXPECT(q.typed == "A", "Shift+A types 'A' in the guest");
+    }
+    {
+        // The original bug, for the record: the bare key's keysym with Shift held.
+        QemuModel q;
+        q.key(0xffe1, true);
+        q.key('a', true);
+        EXPECT(q.typed == "a", "(model check) bare 'a' with Shift held really would type 'a'");
+    }
+    {
+        Rig r;
+        r.key(KEY_CAPSLOCK, 1);
+        r.key(KEY_CAPSLOCK, 0);
+        r.key(KEY_A, 1);
+        r.key(KEY_A, 0);
+        r.key(KEY_LEFTSHIFT, 1);
+        r.key(KEY_B, 1);
+        r.key(KEY_B, 0);
+        r.key(KEY_LEFTSHIFT, 0);
+        r.key(KEY_C, 1);
+        r.key(KEY_C, 0);
+        QemuModel q;
+        q.run(r.out);
+        EXPECT(q.typed == "AbC", "with Caps Lock on: a -> A, Shift+b -> b, c -> C");
+    }
+    {
+        // The guest's Caps Lock was toggled elsewhere and we do not know: QEMU
+        // repairs it, because our keysym says which case is wanted.
+        Rig r;
+        type_shift_a(r);
+        r.key(KEY_D, 1);
+        r.key(KEY_D, 0);
+        QemuModel q;
+        q.caps = true;  // guest disagrees with us
+        q.run(r.out);
+        EXPECT(q.typed == "Ad", "a guest with Caps Lock already on still types what was meant");
+    }
+
+    {
+        // A held key through the QEMU model: every key-down types a character.
+        Rig r;
+        r.key(KEY_LEFTSHIFT, 1);
+        r.key(KEY_H, 1);
+        r.key(KEY_H, 2);
+        r.key(KEY_H, 2);
+        r.key(KEY_H, 2);
+        r.key(KEY_H, 0);
+        r.key(KEY_LEFTSHIFT, 0);
+        QemuModel q;
+        q.run(r.out);
+        EXPECT(q.typed == "HHHH", "holding Shift+H types HHHH (1 press + 3 repeats)");
     }
 
     std::printf("== escape chord ==\n");
@@ -107,6 +334,27 @@ int main() {
         r.key(KEY_F12, 1);
         EXPECT(r.out.size() == 1 && r.out[0].type == InputEvent::Type::Key,
                "F12 alone goes to the guest");
+    }
+
+    std::printf("== escape chord off (kiosk) ==\n");
+    {
+        Rig r;
+        r.in.set_escape_chord(false);
+        r.key(KEY_RIGHTCTRL, 1);
+        r.key(KEY_F12, 1);
+        r.key(KEY_F12, 0);
+        r.key(KEY_RIGHTCTRL, 0);
+        bool detach = false;
+        for (const InputEvent& e : r.out) detach = detach || e.type == InputEvent::Type::Detach;
+        EXPECT(!detach, "Right-Ctrl + F12 no longer detaches");
+        EXPECT(r.out.size() == 4 && r.out[0].keysym == 0xffe4 && r.out[1].keysym == 0xffc9 &&
+                   r.out[1].down && !r.out[2].down && r.out[3].keysym == 0xffe4 && !r.out[3].down,
+               "it goes to the guest as Control_R, F12, F12 up, Control_R up");
+        r.out.clear();
+        r.in.set_escape_chord(true);
+        r.key(KEY_RIGHTCTRL, 1);
+        r.key(KEY_F12, 1);
+        EXPECT(r.out.back().type == InputEvent::Type::Detach, "and switching it back on restores Detach");
     }
 
     std::printf("== mouse ==\n");

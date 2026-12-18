@@ -211,6 +211,46 @@ int main() {
         d.quit();
     }
 
+    std::printf("== dimmed (disconnected) look ==\n");
+    {
+        DisplayOptions opt;
+        opt.backend = DisplayOptions::Backend::Null;
+        opt.null_width = 64;
+        opt.null_height = 48;
+        opt.scale_mode = 2;
+        opt.dump_path = path;
+        DrmDisplay d;
+        std::string err;
+        d.init(opt, &err);
+        d.set_framebuffer(64, 48);
+        std::vector<uint32_t> px(64 * 48, 0xFFC8A064u);  // R=200 G=160 B=100
+        Update u;
+        u.x = 0; u.y = 0; u.w = 64; u.h = 48;
+        d.present_region(u, px);
+        d.set_dimmed(true);
+        expect(d.dimmed(), "dimmed state is reported");
+        d.quit();
+        Ppm dim;
+        expect(dim.load(path) && dim.rgb(10, 10) == 0x322819u, "a quarter of the brightness: (200,160,100) -> (50,40,25)");
+
+        // And back: the retained image comes back at full brightness, with
+        // no loss, and updates that arrive while dimmed are dimmed too.
+        DrmDisplay e;
+        e.init(opt, &err);
+        e.set_framebuffer(64, 48);
+        e.present_region(u, px);
+        e.set_dimmed(true);
+        std::vector<uint32_t> white(4, 0xFFFFFFFFu);
+        Update w;
+        w.x = 0; w.y = 0; w.w = 2; w.h = 2;
+        e.present_region(w, white);
+        e.set_dimmed(false);
+        e.quit();
+        Ppm back;
+        expect(back.load(path) && back.rgb(10, 10) == 0xC8A064u && back.rgb(0, 0) == 0xFFFFFFu,
+               "undimming restores full brightness, including updates made while dimmed");
+    }
+
     std::printf("\n%s\n", failures ? "FAIL" : "PASS");
     return failures;
 }

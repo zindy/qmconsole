@@ -127,7 +127,35 @@ void EvdevInput::translate(const input_event& ev, PendingMotion& pend,
     switch (ev.type) {
         case EV_KEY: {
             const unsigned code = ev.code;
-            if (ev.value == 2) return;  // autorepeat: the guest has its own
+
+            if (ev.value == 2) {
+                // The kernel's autorepeat. Nothing repeats on the guest side:
+                // QEMU treats a key-down on an already-pressed key as typematic
+                // repeat and passes it on, so we send another key-down (no
+                // key-up between), as an X11 VNC client would.
+                // Not for modifiers and lock keys: QEMU toggles Caps/Num Lock
+                // on every key-down, and repeating Shift/Ctrl/Alt means nothing.
+                // And only for keys we saw go down (we hold their release too).
+                if (code >= BTN_MISC || code >= down_.size() || !down_[code]) return;
+                switch (code) {
+                    case KEY_LEFTSHIFT: case KEY_RIGHTSHIFT:
+                    case KEY_LEFTCTRL:  case KEY_RIGHTCTRL:
+                    case KEY_LEFTALT:   case KEY_RIGHTALT:
+                    case KEY_LEFTMETA:  case KEY_RIGHTMETA:
+                    case KEY_CAPSLOCK:  case KEY_NUMLOCK: case KEY_SCROLLLOCK:
+                        return;
+                    default:
+                        break;
+                }
+                if (sym_down_[code] == 0) return;
+                InputEvent e;
+                e.type = InputEvent::Type::Key;
+                e.keysym = sym_down_[code];  // same keysym as the press, whatever Shift did since
+                e.down = true;
+                out.push_back(e);
+                return;
+            }
+
             const bool down = ev.value != 0;
 
             if (code == BTN_LEFT || code == BTN_RIGHT || code == BTN_MIDDLE) {
@@ -141,7 +169,7 @@ void EvdevInput::translate(const input_event& ev, PendingMotion& pend,
             if (code >= BTN_MISC || code >= down_.size()) return;  // other buttons
 
             // Escape chord: Right-Ctrl + F12. Left-Ctrl is a normal guest key.
-            if (down && code == KEY_F12 && down_[KEY_RIGHTCTRL]) {
+            if (escape_chord_ && down && code == KEY_F12 && down_[KEY_RIGHTCTRL]) {
                 InputEvent e;
                 e.type = InputEvent::Type::Detach;
                 out.push_back(e);
@@ -151,7 +179,24 @@ void EvdevInput::translate(const input_event& ev, PendingMotion& pend,
             if (!down && !down_[code]) return;  // release of a key we never saw go down
             down_[code] = down;
 
-            const uint32_t sym = keysym_for_keycode(code);
+            uint32_t sym;
+            if (down) {
+                sym = keysym_for_keycode(code);
+                if (code == KEY_CAPSLOCK) caps_ = !caps_;
+                // A VNC client sends the keysym of the character that should
+                // appear, not of the bare key. QEMU compares a letter's case
+                // with its Shift state and "repairs" a mismatch by pressing
+                // Caps Lock itself: lowercase 'a' while Shift is held would
+                // come out lowercase. So letters follow Shift XOR Caps Lock.
+                if (sym >= 'a' && sym <= 'z') {
+                    const bool shift = down_[KEY_LEFTSHIFT] || down_[KEY_RIGHTSHIFT];
+                    if (shift != caps_) sym -= 'a' - 'A';
+                }
+                sym_down_[code] = sym;
+            } else {
+                sym = sym_down_[code];  // release exactly what was pressed
+                sym_down_[code] = 0;
+            }
             if (sym == 0) return;  // no X11 keysym: keep it off the wire
             InputEvent e;
             e.type = InputEvent::Type::Key;
@@ -253,6 +298,16 @@ void EvdevInput::rescan() {
         if (!kbd && !mouse) {
             ::close(fd);
             continue;
+        }
+
+        if (kbd && !caps_seeded_) {
+            // Start from the keyboard's own Caps Lock state, so the first letters
+            // typed match the light on the keyboard.
+            unsigned long leds[(LED_MAX + kBitsPerLong) / kBitsPerLong] = {0};
+            if (::ioctl(fd, EVIOCGLED(sizeof(leds)), leds) >= 0) {
+                caps_ = test_bit(LED_CAPSL, leds);
+                caps_seeded_ = true;
+            }
         }
 
         if (::ioctl(fd, EVIOCGRAB, 1) != 0 && verbose_) {

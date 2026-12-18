@@ -200,8 +200,37 @@ def main():
     args, _unknown = ap.parse_known_args()
 
     if args.log:
-        logf = open(args.log, "w")
+        # QMSTUB_APPEND: one log across several launches (a kiosk reconnecting).
+        logf = open(args.log, "a" if os.environ.get("QMSTUB_APPEND") else "w")
     log("argv:%r" % sys.argv[1:])
+
+    # Which launch is this? A kiosk starts a new proxy for every attempt, so the
+    # stub keeps a counter in a file to behave differently across attempts:
+    #   QMSTUB_FAIL_FIRST=k    the first k launches exit with an error at once
+    #                          (like `qm` on a VM that is not running yet)
+    #   QMSTUB_DIE_SESSION=s + QMSTUB_DIE_AFTER=m
+    #                          launch s dies abruptly after sending m rectangles
+    #                          (like a VM that reboots under the session)
+    #   QMSTUB_HOLD_AFTER=h    after h rectangles, stop answering but stay connected
+    global die_after, hold_after
+    session = 0
+    sfile = os.environ.get("QMSTUB_SESSION_FILE")
+    if sfile:
+        try:
+            session = int(open(sfile).read().strip() or "0")
+        except (OSError, ValueError):
+            session = 0
+        open(sfile, "w").write(str(session + 1))
+    log("session:%d" % session)
+    if session < int(os.environ.get("QMSTUB_FAIL_FIRST", "0")):
+        sys.stderr.write("qm vncproxy: simulated failure (VM not running)\n")
+        sys.stderr.flush()
+        log("simulated_failure")
+        sys.exit(1)
+    die_after = hold_after = 0
+    if session == int(os.environ.get("QMSTUB_DIE_SESSION", "-1")):
+        die_after = int(os.environ.get("QMSTUB_DIE_AFTER", "0"))
+    hold_after = int(os.environ.get("QMSTUB_HOLD_AFTER", "0"))
 
     rect_limit = int(os.environ.get("QMSTUB_RECTS", "0"))
 
@@ -220,8 +249,19 @@ def main():
             elif t == 2:          # SetEncodings: 1 pad, U16 n, then n * S32
                 inp(1)
                 n = u16(inp(2))
-                inp(4 * n)
+                encs = struct.unpack(">%di" % n, inp(4 * n))
                 log("encodings:%d" % n)
+                # QEMU announces whether the guest has an absolute (tablet) or
+                # a relative (mouse) pointer, if the client asked for the
+                # "pointer type change" pseudo-encoding (-257). The rectangle's
+                # x field carries the answer; w/h are the screen size.
+                has_ptc = -257 in encs
+                log("ptr_type_change:%d" % (1 if has_ptc else 0))
+                mode = os.environ.get("QMSTUB_POINTER")
+                if has_ptc and mode in ("absolute", "relative"):
+                    emit(struct.pack(">BxH", 0, 1))
+                    emit(struct.pack(">HHHHi", 1 if mode == "absolute" else 0, 0, W, H, -257))
+                    log("sent_pointer_type:%s" % mode)
             elif t == 3:          # FramebufferUpdateRequest: incremental + 4 * U16
                 b = inp(9)
                 log("fbreq:%d,%d,%dx%d" % (u16(b, 1), u16(b, 3), u16(b, 5), u16(b, 7)))
@@ -238,6 +278,11 @@ def main():
                         send_copy_rect()
                     rect += 1
                     log("sent_rect:%d" % rect)
+                    if die_after and rect >= die_after:
+                        log("dying_abruptly")
+                        os._exit(0)
+                    if hold_after and rect >= hold_after:
+                        limit_hit = True  # stop answering, but stay connected
                     if rect_limit and rect >= rect_limit:
                         log("rect_limit_reached:%d" % rect)
                         limit_hit = True

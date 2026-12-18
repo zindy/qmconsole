@@ -164,6 +164,72 @@ grep -q "guest image 0 of 307200 pixels non-black" "$WORK/stderr7" \
   && pass "blank guest is reported as 0 non-black pixels" \
   || bad "blank guest not diagnosed ($(grep summary "$WORK/stderr7" | head -c 200))"
 
+echo "== guest pointer type (QEMU pointer-type-change) =="
+# The client asks for the pseudo-encoding, and reacts to what the guest says:
+# a tablet (absolute) or a plain mouse (relative). Rendering must be unaffected.
+grep -q "ptr_type_change:1" "$WORK/log" && pass "client advertises pointer-type-change" \
+  || bad "client did not advertise pointer-type-change"
+for mode in absolute relative; do
+  env QMSTUB_POINTER=$mode QMSTUB_RECTS=2 QMSTUB_LOG="$WORK/log8" \
+    timeout 25 "$BIN" -v 101 --qm "$STUB" --display null:640x480 --scale native \
+    --dump "$WORK/screen8.ppm" >/dev/null 2>"$WORK/stderr8"
+  rc8=$?
+  if [ "$rc8" -eq 0 ] && grep -q "guest pointer: $mode" "$WORK/stderr8"; then
+    pass "guest pointer reported as $mode"
+  else
+    bad "guest pointer $mode: rc=$rc8 ($(grep 'guest pointer' "$WORK/stderr8" | head -c 120))"
+  fi
+  if python3 tests/check_screen.py "$WORK/screen8.ppm" "0,0,160,120,8,8" >/dev/null 2>&1; then
+    pass "rendering unaffected by the $mode notice"
+  else
+    bad "rendering broken by the $mode notice"
+  fi
+done
+
+echo "== kiosk: it never leaves, and it reconnects =="
+# A kiosk stopped only by the timeout (rc 124) proves it did not quit by itself.
+# --retry-max 1 keeps the retry delay at one second so the test stays short.
+kiosk_run() { # kiosk_run <seconds> <stub env...>  -> sets krc; log in $WORK/klog
+  secs=$1; shift
+  rm -f "$WORK/kcnt" "$WORK/klog" "$WORK/kscreen.ppm"
+  env QMSTUB_SESSION_FILE="$WORK/kcnt" QMSTUB_APPEND=1 QMSTUB_LOG="$WORK/klog" "$@" \
+    timeout -s TERM "$secs" "$BIN" --kiosk --retry-max 1 101 --qm "$STUB" \
+    --display null:640x480 --scale native --dump "$WORK/kscreen.ppm" \
+    >/dev/null 2>"$WORK/kerr"
+  krc=$?
+}
+
+# The VM "reboots" under the session: the proxy dies after the first frame.
+kiosk_run 7 QMSTUB_DIE_SESSION=0 QMSTUB_DIE_AFTER=1 QMSTUB_HOLD_AFTER=1
+[ "$krc" -eq 124 ] && pass "kiosk keeps running after the proxy dies" \
+  || bad "kiosk quit by itself after the proxy died (rc=$krc)"
+[ "$(grep -c '^session:' "$WORK/klog")" -ge 2 ] && pass "kiosk started a second session" \
+  || bad "kiosk did not reconnect ($(grep -c '^session:' "$WORK/klog") session(s))"
+grep -q "connection to vm 101 lost; reconnecting" "$WORK/kerr" && pass "kiosk says it is reconnecting" \
+  || bad "kiosk did not say it was reconnecting"
+python3 tests/check_screen.py "$WORK/kscreen.ppm" "0,0,0,0,0,0" >/dev/null 2>&1 \
+  && pass "after reconnecting the picture is back, at full brightness" \
+  || bad "picture wrong after reconnecting"
+
+# The VM is not running yet when the kiosk starts: two failed attempts first.
+kiosk_run 8 QMSTUB_FAIL_FIRST=2 QMSTUB_HOLD_AFTER=1
+[ "$krc" -eq 124 ] && pass "kiosk keeps retrying while the VM is down" \
+  || bad "kiosk gave up while the VM was down (rc=$krc)"
+[ "$(grep -c simulated_failure "$WORK/klog")" -eq 2 ] && grep -q "sent_rect:1" "$WORK/klog" \
+  && python3 tests/check_screen.py "$WORK/kscreen.ppm" "0,0,0,0,0,0" >/dev/null 2>&1 \
+  && pass "it connected as soon as the VM came up and showed it" \
+  || bad "kiosk did not pick up the VM once it was running"
+
+# Without --kiosk the same proxy death ends qmconsole (the normal behaviour).
+rm -f "$WORK/kcnt" "$WORK/klog"
+env QMSTUB_SESSION_FILE="$WORK/kcnt" QMSTUB_APPEND=1 QMSTUB_LOG="$WORK/klog" \
+  QMSTUB_DIE_SESSION=0 QMSTUB_DIE_AFTER=1 \
+  timeout -s TERM 10 "$BIN" 101 --qm "$STUB" --display null:640x480 >/dev/null 2>"$WORK/kerr"
+nrc=$?
+[ "$nrc" -ne 124 ] && grep -q "proxy exited" "$WORK/kerr" && [ "$(grep -c '^session:' "$WORK/klog")" -eq 1 ] \
+  && pass "without --kiosk a dying proxy still ends qmconsole, with a reason" \
+  || bad "non-kiosk behaviour changed (rc=$nrc)"
+
 echo "== no VM configuration was touched =="
 # The wrapper must only ever exec `qm vncproxy`; it must not shell out to
 # anything that rewrites /etc/pve or the VM's .conf.

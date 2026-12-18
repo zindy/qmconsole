@@ -60,6 +60,11 @@ public:
     // Repaints everything from the retained guest image.
     void invalidate();
 
+    // Shows the retained guest image at a quarter of its brightness, as a
+    // wordless "disconnected" indicator, or normally again. Repaints at once.
+    void set_dimmed(bool dimmed);
+    bool dimmed() const { return dim_; }
+
     // Draws colour bars and a grey border straight onto the screen, with no
     // guest involved: if you can see them, the display path works. The next
     // set_framebuffer()/invalidate() paints over them.
@@ -144,6 +149,7 @@ private:
 
     std::vector<uint32_t> guest_;        // retained guest image, fb_w_ * fb_h_
     std::string info_;
+    bool dim_ = false;
     bool close_requested_ = false;
     bool initialised_ = false;
     bool dirty_failed_ = false;    // driver has no DIRTYFB: stop asking

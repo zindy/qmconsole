@@ -68,6 +68,16 @@ public:
     void translate(const input_event& ev, PendingMotion& pend,
                    std::vector<InputEvent>& out);
 
+    // Right-Ctrl + F12 normally produces a Detach event. A kiosk turns that off:
+    // the chord then goes to the guest like any other keys.
+    void set_escape_chord(bool enabled) { escape_chord_ = enabled; }
+
+    // Caps Lock as the guest should see it. Seeded from the keyboard's LED when
+    // it is first opened, then toggled by each Caps Lock press. Public so
+    // tests can set it.
+    void set_caps_lock(bool on) { caps_ = on; caps_seeded_ = true; }
+    bool caps_lock() const { return caps_; }
+
     size_t keyboard_count() const;
     size_t mouse_count() const;
 
@@ -89,6 +99,12 @@ private:
     // Keys we have seen go down; releases for anything else (for example the
     // Enter that launched us) are not forwarded to the guest.
     std::vector<bool> down_ = std::vector<bool>(0x300, false);
+    // The keysym sent when each key went down, so its release sends the same
+    // one even if Shift or Caps Lock changed in between (else: stuck keys).
+    std::vector<uint32_t> sym_down_ = std::vector<uint32_t>(0x300, 0);
+    bool caps_ = false;
+    bool caps_seeded_ = false;
+    bool escape_chord_ = true;
     int64_t last_scan_ms_ = 0;
     bool verbose_ = false;
 };

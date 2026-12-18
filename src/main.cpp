@@ -13,6 +13,7 @@
 //
 // Escape chord: Right-Ctrl + F12 detaches and reaps the child.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cerrno>
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <getopt.h>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unistd.h>
@@ -114,6 +116,11 @@ void print_usage(const char* prog) {
                  "      --dump FILE      with --display null: write the final screen as a PPM\n"
                  "      --test-pattern   show colour bars for 2 s before the guest (proves the\n"
                  "                       display path works, independent of the VM)\n"
+                 "      --kiosk          never leave: the escape chord goes to the guest, and when\n"
+                 "                       the connection to the VM ends (reboot, stop, proxy exit)\n"
+                 "                       the last picture stays, dimmed, while it reconnects.\n"
+                 "                       Stop it with SIGTERM or SIGINT from another login.\n"
+                 "      --retry-max SEC  kiosk: longest wait between reconnect attempts (default 15)\n"
                  "  -v, --verbose        trace handshake and child lifecycle\n"
                  "  -h, --help           this text\n"
                  "  -V, --version        version\n"
@@ -133,6 +140,8 @@ int main(int argc, char** argv) {
     long vmid = 0;
     bool show_cursor = false;
     bool test_pattern = false;
+    bool kiosk = false;
+    int retry_max_ms = 15000;
     topt.handshake_timeout_ms = 15000;
 
     static const option long_opts[] = {
@@ -147,6 +156,8 @@ int main(int argc, char** argv) {
         {"display", required_argument, nullptr, 6},
         {"dump", required_argument, nullptr, 7},
         {"test-pattern", no_argument, nullptr, 8},
+        {"kiosk", no_argument, nullptr, 9},
+        {"retry-max", required_argument, nullptr, 10},
         {"verbose", no_argument, nullptr, 'v'},
         {"help", no_argument, nullptr, 'h'},
         {"version", no_argument, nullptr, 'V'},
@@ -209,6 +220,13 @@ int main(int argc, char** argv) {
             case 8:
                 test_pattern = true;
                 break;
+            case 9:
+                kiosk = true;
+                break;
+            case 10:
+                retry_max_ms = std::atoi(optarg) * 1000;
+                if (retry_max_ms < 1000) retry_max_ms = 1000;
+                break;
             case 'v':
                 topt.verbose = true;
                 break;
@@ -257,7 +275,8 @@ int main(int argc, char** argv) {
     install_signal_handlers();
 
     AppState state;
-    RfbTransport rfb;
+    std::unique_ptr<RfbTransport> rfb_owner;
+    RfbTransport* rfb = nullptr;  // the current session; null while a kiosk is disconnected
     DrmDisplay display;
     EvdevInput input;
 
@@ -283,35 +302,52 @@ int main(int argc, char** argv) {
         state.raw_status = raw_status;
     };
 
-    // Fail fast on a bad vmid before the screen is taken over.
     std::string err;
-    if (!rfb.start(vmid, topt, on_framebuffer, on_resize, on_close, &err)) {
-        std::fprintf(stderr, "%s: %s\n", prog, err.c_str());
-        return 1;
-    }
-    logf(topt.verbose, "attached to vm %ld via `qm vncproxy` (pid %d)", vmid,
-         rfb.child_pid());
+
+    // Starts a brand-new proxy session (a fresh transport each time, so nothing
+    // of a dead one can leak into the next) and waits for its handshake. On
+    // success `rfb` points at it.
+    auto connect_session = [&](std::string* why) -> bool {
+        auto t = std::make_unique<RfbTransport>();
+        {
+            std::lock_guard<std::mutex> lk(state.mu);
+            state.proxy_gone = false;
+            state.raw_status = 0;
+            state.geometry_pending = false;
+        }
+        if (!t->start(vmid, topt, on_framebuffer, on_resize, on_close, why)) return false;
+        logf(topt.verbose, "attached to vm %ld via `qm vncproxy` (pid %d)", vmid,
+             t->child_pid());
+
+        FramebufferInfo fi;
+        std::vector<uint32_t> px;
+        const int budget_ms = topt.handshake_timeout_ms + 2000;
+        for (int waited = 0; waited < budget_ms && g_signal == 0 && t->running() &&
+                             !t->snapshot(fi, px);
+             waited += 10) {
+            usleep(10 * 1000);
+        }
+        if (g_signal != 0 || !t->snapshot(fi, px)) {
+            *why = "could not attach to vm " + std::to_string(vmid) +
+                   " (see the message above)";
+            t->stop();
+            for (int i = 0; i < 50 && !t->reap_child(); ++i) usleep(10 * 1000);
+            return false;
+        }
+        rfb_owner = std::move(t);
+        rfb = rfb_owner.get();
+        return true;
+    };
 
     // Take over the screen only once the proxy handshake has succeeded. A proxy
     // that fails to start (VM not running, bad credentials, qm missing) then
     // leaves its error on the text console and a non-zero exit status, rather
-    // than a black flash and a silent exit 0.
-    {
-        FramebufferInfo fi;
-        std::vector<uint32_t> px;
-        const int budget_ms = topt.handshake_timeout_ms + 2000;
-        for (int waited = 0; waited < budget_ms && g_signal == 0 && rfb.running() &&
-                             !rfb.snapshot(fi, px);
-             waited += 10) {
-            usleep(10 * 1000);
-        }
-        if (g_signal != 0 || !rfb.snapshot(fi, px)) {
-            if (g_signal == 0) {
-                std::fprintf(stderr, "%s: could not attach to vm %ld (see the message above)\n",
-                             prog, vmid);
-            }
-            rfb.stop();
-            for (int i = 0; i < 50 && !rfb.reap_child(); ++i) usleep(10 * 1000);
+    // than a black flash and a silent exit 0. (A kiosk instead has to wait for
+    // its VM, so it takes the screen first and retries below.)
+    if (!kiosk) {
+        std::string why;
+        if (!connect_session(&why)) {
+            if (g_signal == 0) std::fprintf(stderr, "%s: %s\n", prog, why.c_str());
             return 1;
         }
     }
@@ -319,7 +355,7 @@ int main(int argc, char** argv) {
     dopt.verbose = topt.verbose;
     if (!display.init(dopt, &err)) {
         std::fprintf(stderr, "%s: %s\n", prog, err.c_str());
-        rfb.stop();
+        if (rfb) rfb->stop();
         return 1;
     }
 
@@ -337,9 +373,11 @@ int main(int argc, char** argv) {
         if (!input.init(topt.verbose, &err)) {
             std::fprintf(stderr, "%s: %s\n", prog, err.c_str());
             display.quit();
-            rfb.stop();
+            if (rfb) rfb->stop();
             return 1;
         }
+        // A kiosk has no way out from the keyboard: the chord is just keys.
+        input.set_escape_chord(!kiosk);
         if (input.keyboard_count() == 0) {
             std::fprintf(stderr,
                          "%s: warning: no keyboard found under /dev/input (will pick one up "
@@ -356,40 +394,105 @@ int main(int argc, char** argv) {
              input.mouse_count());
     }
 
-    // Paint the first frame up front so the console is never left black while
-    // the guest settles into its final mode.
-    {
+    // Host mouse -> RFB pointer messages, in the way the guest's pointing
+    // device needs (absolute for a tablet, raw movement for a plain mouse).
+    PointerRouter pointer(display, [&rfb](uint8_t mask, uint16_t x, uint16_t y) {
+        if (rfb) rfb->send_pointer(mask, x, y);
+    });
+    pointer.center();
+    int last_pointer_mode = -2;  // forces the first log line
+    std::vector<InputEvent> events;
+
+    // Paints the new session's picture straight away, so the console is never
+    // left black (or dimmed) while the guest settles into its final mode.
+    auto adopt_session = [&]() {
         FramebufferInfo fi;
         std::vector<uint32_t> pixels;
-        if (rfb.snapshot(fi, pixels)) {
+        if (rfb && rfb->snapshot(fi, pixels)) {
             display.set_framebuffer(fi.width, fi.height);
             const Update u{0, 0, fi.width, fi.height};
             display.present_region(u, pixels);
         } else {
             logf(topt.verbose, "no framebuffer yet at startup");
         }
+        display.set_dimmed(false);
+        last_pointer_mode = -2;  // the new guest announces its pointer type again
+    };
+
+    // Uploads whatever the I/O thread produced. One update per dirty rect;
+    // pixels come straight out of the mirrored framebuffer.
+    auto paint_pending = [&]() -> bool {
+        bool painted = false;
+        Update u;
+        std::vector<uint32_t> rect;
+        while (rfb && rfb->take_update(u)) {
+            if (u.empty()) continue;
+            if (!rfb->copy_region(u.x, u.y, u.w, u.h, rect)) break;
+            display.present_region(u, rect);
+            painted = true;
+        }
+        return painted;
+    };
+
+    // A wait that stays responsive: input is read and thrown away (there is no
+    // guest to give it to) and a signal ends the wait at once.
+    auto pause_ms = [&](int ms) {
+        for (int waited = 0; waited < ms && g_signal == 0; waited += 20) {
+            if (use_input) {
+                input.wait(20);
+                events.clear();
+                input.poll(events);
+            } else {
+                usleep(20 * 1000);
+            }
+        }
+        events.clear();
+    };
+
+    // Kiosk: keeps trying until the VM answers. Waits 1 s, then doubles up to
+    // --retry-max between attempts. Returns false only if a signal arrived.
+    int retry_ms = 1000;
+    auto kiosk_connect = [&](bool wait_first) -> bool {
+        bool first = true;
+        while (g_signal == 0) {
+            if (!first || wait_first) {
+                pause_ms(retry_ms);
+                retry_ms = std::min(retry_ms * 2, retry_max_ms);
+                if (g_signal != 0) break;
+            }
+            first = false;
+            std::string why;
+            if (connect_session(&why)) {
+                retry_ms = 1000;
+                adopt_session();
+                return true;
+            }
+            if (g_signal != 0) break;
+            std::fprintf(stderr, "%s: %s; retrying\n", prog, why.c_str());
+        }
+        return false;
+    };
+
+    if (kiosk) {
+        display.invalidate();  // a black screen while the first connection is made
+        kiosk_connect(false);
+    } else {
+        adopt_session();
     }
 
-    // Host mouse -> RFB pointer messages, in the way the guest's pointing
-    // device needs (absolute for a tablet, raw movement for a plain mouse).
-    PointerRouter pointer(display, [&rfb](uint8_t mask, uint16_t x, uint16_t y) {
-        rfb.send_pointer(mask, x, y);
-    });
-    pointer.center();
-    int last_pointer_mode = -2;  // forces the first log line
-    std::vector<InputEvent> events;
-
-    while (!display.close_requested() && rfb.running() && g_signal == 0) {
+    while (!display.close_requested() && g_signal == 0) {
         // The guest tells us (and may change its mind, e.g. when a tablet
         // driver loads) whether its pointer is absolute or relative.
-        const int pm = rfb.pointer_mode();
-        if (pm != last_pointer_mode) {
-            last_pointer_mode = pm;
-            pointer.set_relative(pm == 0);
-            logf(topt.verbose, "guest pointer: %s",
-                 pm == 1 ? "absolute (tablet): sending positions"
-                         : pm == 0 ? "relative (mouse): sending raw movement"
-                                   : "not reported: sending positions");
+        if (rfb) {
+            const int pm = rfb->pointer_mode();
+            if (pm != last_pointer_mode) {
+                last_pointer_mode = pm;
+                pointer.set_relative(pm == 0);
+                logf(topt.verbose, "guest pointer: %s",
+                     pm == 1 ? "absolute (tablet): sending positions"
+                             : pm == 0 ? "relative (mouse): sending raw movement"
+                                       : "not reported: sending positions");
+            }
         }
 
         events.clear();
@@ -402,7 +505,7 @@ int main(int argc, char** argv) {
                     break;
 
                 case InputEvent::Type::Key:
-                    rfb.send_key(ev.keysym, ev.down);
+                    if (rfb) rfb->send_key(ev.keysym, ev.down);
                     break;
 
                 case InputEvent::Type::Motion:
@@ -431,48 +534,56 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (geo_changed) rfb.request_full_update();
+        if (geo_changed && rfb) rfb->request_full_update();
 
-        // Upload whatever the I/O thread produced. One update per dirty rect;
-        // pixels come straight out of the mirrored framebuffer.
-        Update u;
-        std::vector<uint32_t> rect;
         bool painted = display.commit_view();  // a pan from the events above
-        while (rfb.take_update(u)) {
-            if (u.empty()) continue;
-            if (!rfb.copy_region(u.x, u.y, u.w, u.h, rect)) break;
-            display.present_region(u, rect);
-            painted = true;
-        }
+        if (paint_pending()) painted = true;
 
-        bool gone = false;
-        int raw_status = 0;
-        {
+        bool over = (rfb == nullptr) || !rfb->running();
+        if (!over) {
             std::lock_guard<std::mutex> lk(state.mu);
-            gone = state.proxy_gone;
-            raw_status = state.raw_status;
+            over = state.proxy_gone;
         }
-        if (gone) {
-            rfb.reap_child();
-            const int status = rfb.exit_status();
-            if (raw_status != 0) {
-                std::fprintf(stderr, "%s: proxy died on signal %d\n", prog,
-                             raw_status);
-            } else {
-                std::fprintf(stderr, "%s: proxy exited (status %d); guest stopped?\n",
-                             prog, status);
+        if (over) {
+            paint_pending();  // the last frame the guest sent
+            if (g_signal == 0 && rfb) {
+                int raw_status = 0;
+                {
+                    std::lock_guard<std::mutex> lk(state.mu);
+                    raw_status = state.raw_status;
+                }
+                for (int i = 0; i < 20 && !rfb->reap_child(); ++i) usleep(10 * 1000);
+                if (raw_status != 0) {
+                    std::fprintf(stderr, "%s: proxy died on signal %d\n", prog, raw_status);
+                } else {
+                    std::fprintf(stderr, "%s: proxy exited (status %d); guest stopped?\n",
+                                 prog, rfb->exit_status());
+                }
             }
-            break;
+            if (!kiosk || g_signal != 0) break;
+
+            // Kiosk: keep the last picture, dimmed, and reconnect.
+            std::fprintf(stderr, "%s: connection to vm %ld lost; reconnecting\n", prog, vmid);
+            display.set_dimmed(true);
+            if (rfb) {
+                rfb->stop();
+                for (int i = 0; i < 50 && !rfb->reap_child(); ++i) usleep(10 * 1000);
+            }
+            rfb = nullptr;
+            rfb_owner.reset();
+            retry_ms = 1000;
+            kiosk_connect(true);
+            continue;
         }
 
-        if (topt.verbose) {
+        if (topt.verbose && rfb) {
             // Every few seconds: is data still flowing? Distinguishes a stalled
             // session from a static (or black) guest screen.
             static auto last_beat = std::chrono::steady_clock::now();
             const auto now = std::chrono::steady_clock::now();
             if (now - last_beat >= std::chrono::seconds(3)) {
                 last_beat = now;
-                const RfbTransport::SessionStats st = rfb.stats();
+                const RfbTransport::SessionStats st = rfb->stats();
                 logf(true, "alive: %llu updates so far, %llu frames painted",
                      static_cast<unsigned long long>(st.updates),
                      static_cast<unsigned long long>(display.frame_count()));
@@ -493,24 +604,16 @@ int main(int argc, char** argv) {
     // The loop can end (proxy EOF, signal) with updates already received but
     // not yet painted; show them so the last frame on screen is the guest's
     // last frame, not a stale one.
-    {
-        Update u;
-        std::vector<uint32_t> rect;
-        while (rfb.take_update(u)) {
-            if (u.empty()) continue;
-            if (!rfb.copy_region(u.x, u.y, u.w, u.h, rect)) break;
-            display.present_region(u, rect);
-        }
-    }
+    paint_pending();
 
-    if (topt.verbose) {
+    if (topt.verbose && rfb) {
         // Tells "the guest sent black" apart from "we failed to paint": what
         // arrived, and how much of the mirrored guest image is not black.
-        const RfbTransport::SessionStats st = rfb.stats();
+        const RfbTransport::SessionStats st = rfb->stats();
         FramebufferInfo fi;
         std::vector<uint32_t> image;
         size_t lit = 0;
-        if (rfb.snapshot(fi, image)) {
+        if (rfb->snapshot(fi, image)) {
             for (uint32_t p : image) lit += (p & 0x00FFFFFFu) != 0 ? 1 : 0;
         }
         logf(true,
@@ -530,8 +633,10 @@ int main(int argc, char** argv) {
     // shut the proxy down.
     input.close_all();
     display.quit();
-    rfb.stop();
-    for (int i = 0; i < 50 && !rfb.reap_child(); ++i) usleep(10 * 1000);
+    if (rfb) {
+        rfb->stop();
+        for (int i = 0; i < 50 && !rfb->reap_child(); ++i) usleep(10 * 1000);
+    }
 
     logf(topt.verbose, "detached from vm %ld", vmid);
 
