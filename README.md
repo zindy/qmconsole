@@ -204,4 +204,4 @@ The stub's authentication check uses an independent DES implementation (python-c
 
 ## License
 
-Add a `LICENSE` file of your choice.
+This project is licensed under the Unlicense. See the [LICENSE file](LICENSE) for the full terms.
