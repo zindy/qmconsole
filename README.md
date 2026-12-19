@@ -93,6 +93,7 @@ Holding a key repeats it. Nothing repeats on the guest side over VNC, so the hos
 | --- | --- |
 | `-s, --scale MODE` | `fit` (default), `fill`, or `native` / `1:1` |
 | `--qm PATH` | `qm` binary to run (default: `qm` from `PATH`) |
+| `--query` | Print the local display's size and, with a `<vmid>`, the VM's console size, then exit (see [Matching the VM's screen to your monitor](#matching-the-vms-screen-to-your-monitor)) |
 | `--kiosk` | Never leave: the escape chord is passed to the guest, and a lost connection is retried (see [Kiosk mode](#kiosk-mode)) |
 | `--retry-max SEC` | Kiosk: longest wait between reconnect attempts (default 15) |
 | `--device PATH` | DRM device, e.g. `/dev/dri/card1` (default: first card with a connected output) |
@@ -102,6 +103,34 @@ Holding a key repeats it. Nothing repeats on the guest side over VNC, so the hos
 | `--dump FILE` | With `--display null`: write the final screen as a PPM |
 | `-f`, `-w`, `--refresh`, `--cursor`, `--no-cursor` | Accepted for compatibility, no effect (always fullscreen; the guest draws its own cursor) |
 | `-h`, `-V` | Help, version |
+
+## Matching the VM's screen to your monitor
+
+With `--scale native` a VM whose console is exactly the size of your monitor is shown pixel for pixel, with nothing scaled, cropped or bordered. Two steps get you there.
+
+**1. Compare the sizes.** `--query` reports the local display and, if you give a `<vmid>`, the VM's console size, without taking over the screen:
+
+```
+$ qmconsole --query 102
+local display /dev/dri/card0:
+  VGA-1: connected, preferred 1280x800@60Hz, showing 1280x800@60Hz, 7 modes   <- qmconsole would use this
+vm 102 console: 1024x768  ("QEMU (w10)")
+  smaller than the display: --scale native centres it with a black border; fit and fill scale it up
+```
+
+(That is an example; your output will differ.) The line marked `<-` is the output and mode qmconsole would use. Add `-v` to list every mode the display offers. Querying a VM connects to it like a normal session does, which Proxmox may treat as replacing another open console session.
+
+**2. Change the VM's resolution in the firmware.** For a VM that boots with UEFI (OVMF), you can set the console's resolution from the firmware's setup screen. This is the same EDK II firmware menu used by other KVM platforms, and it was reported to work for Windows guests on the Proxmox forum. SeaBIOS VMs have no such menu.
+
+1. Reset the VM so it starts booting again, from the web UI or with `qm reset <vmid>`. This interrupts the VM, so pick a quiet moment. A reset keeps the same QEMU process, so a qmconsole session that is already open stays connected.
+2. Press **F2** straight away, while the firmware starts, to enter the UEFI setup menu.
+3. Choose **Device Manager** (up/down arrows, Enter).
+4. Choose **OVMF Platform Configuration** (Enter).
+5. On the **Change Preferred** field, use the left and right arrow keys to step through the available resolutions until you reach the one you want.
+6. Press **F10** to save the change, or **Esc** to go back without saving.
+7. Reset the VM again, from the setup menu's own reset option or as in step 1. The firmware, and the operating system once it starts from that mode, then use the new resolution. One report says Windows sometimes needs to be booted once and rebooted before the change shows, so reboot it a second time if the first doesn't seem to take.
+
+The resolutions on offer depend on the VM's display adapter and the firmware version, and menu wording can differ slightly between OVMF builds. Once a full display driver is running in the guest, the operating system's own display settings take over from the firmware's choice. Run `--query` again afterwards to confirm the new size.
 
 ## Kiosk mode
 
@@ -136,7 +165,7 @@ Run with `-v` first. It prints the display that was set up, the input devices fo
 
 ## Limitations
 
-- RFB 3.8 only, and only the **Raw**, **CopyRect** and **DesktopSize** encodings. That is plenty on a local socket, but it means no compression.
+- RFB 3.8 only, and only the **Raw** and **DesktopSize** encodings (CopyRect is also understood, but current QEMU doesn't send it). There is deliberately no compression: the link is a local socket where bytes are nearly free, while CPU and memory bandwidth, which compression spends, are not. Raw frames are decoded with a row copy, so full-screen 4K updates are limited by memory bandwidth rather than by decoding.
 - Relative mice only. No clipboard, audio, USB redirection or multi-monitor guests.
 - No local cursor is drawn; the guest's own cursor is what you see. With a relative (mouse-type) guest pointer the guest cursor's position is whatever the guest's acceleration makes it, so 1:1 edge panning, which follows qmconsole's own idea of where the pointer is, can drift slightly from it. A tablet pointer in the VM (the Proxmox default) avoids this.
 - Single buffer: very fast redraws can show tearing.
@@ -156,6 +185,8 @@ runs, without any graphics hardware or Proxmox install:
 - `tests/test_display`: the colour-bar pattern, letterbox mapping, the 1:1 viewport, panning and centring, and the dimmed look.
 - `tests/test_pointer`: the pointer logic for absolute and relative guests: exact guest corners at any scale, raw movement forwarded while pinned at the screen edge, buttons, wheel, and switching between modes.
 - `tests/run_session_test.sh`: the real binary against a stub `qm vncproxy` (`tests/stub_qm_vncproxy.py`) that behaves like the real one, including requiring the ticket and VNC authentication. Checks the handshake, kiosk mode (reconnecting after a proxy death and while the VM is down, and that normal mode still exits), the guest pointer type announcement, Raw and CopyRect rendering pixel for pixel (including overlapping copies), scaling modes, authentication failure, a proxy that dies early, and that the binary is fully static.
+
+To measure the client on large screens, the stub can stream full-screen frames as fast as they are requested: `QMSTUB_BENCH=1 QMSTUB_ALL_RAW=1 QMSTUB_SIZE=3840x2160 QMSTUB_RECTS=60 qmconsole -v --qm tests/stub_qm_vncproxy.py --display null:1920x1080 101`, then read the `session summary` line and the wall time.
 
 The stub's authentication check uses an independent DES implementation (python-cryptography, or the `openssl` command) so the client isn't checked against itself. `make debug` builds with AddressSanitizer and UBSan.
 

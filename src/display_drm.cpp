@@ -82,6 +82,8 @@ struct ConnectorInfo {
     uint32_t id = 0;
     uint32_t encoder_id = 0;
     uint32_t connection = 0;
+    uint32_t type = 0;
+    uint32_t type_id = 0;
     std::vector<drm_mode_modeinfo> modes;
     std::vector<uint32_t> encoders;
 };
@@ -110,6 +112,8 @@ bool get_connector(int fd, uint32_t id, ConnectorInfo& ci) {
             ci.id = id;
             ci.encoder_id = c.encoder_id;
             ci.connection = c.connection;
+            ci.type = c.connector_type;
+            ci.type_id = c.connector_type_id;
             return true;
         }
     }
@@ -139,6 +143,109 @@ struct DrmDisplay::DrmImpl {
     size_t map_size = 0;
     int tty_fd = -1;
 };
+
+namespace {
+
+// "HDMI-A-1", "DP-2", "VGA-1": the connector type's name plus its index, the
+// same names the kernel and tools like `modetest` use.
+std::string connector_name(uint32_t type, uint32_t type_id) {
+    static const char* const kNames[] = {
+        "Unknown", "VGA",  "DVI-I", "DVI-D",   "DVI-A",  "Composite", "SVIDEO",
+        "LVDS",    "Component", "DIN", "DP",   "HDMI-A", "HDMI-B",    "TV",
+        "eDP",     "Virtual",   "DSI", "DPI",  "Writeback", "SPI",    "USB"};
+    static_assert(DRM_MODE_CONNECTOR_VGA == 1 && DRM_MODE_CONNECTOR_DVII == 2 &&
+                      DRM_MODE_CONNECTOR_LVDS == 7 && DRM_MODE_CONNECTOR_DisplayPort == 10 &&
+                      DRM_MODE_CONNECTOR_HDMIA == 11 && DRM_MODE_CONNECTOR_eDP == 14 &&
+                      DRM_MODE_CONNECTOR_VIRTUAL == 15,
+                  "the name table below follows the kernel's connector numbering");
+    const size_t n = sizeof(kNames) / sizeof(kNames[0]);
+    return std::string(type < n ? kNames[type] : "Unknown") + "-" + std::to_string(type_id);
+}
+
+OutputMode to_output_mode(const drm_mode_modeinfo& m) {
+    OutputMode o;
+    o.width = m.hdisplay;
+    o.height = m.vdisplay;
+    o.refresh = static_cast<int>(m.vrefresh);
+    o.preferred = (m.type & DRM_MODE_TYPE_PREFERRED) != 0;
+    return o;
+}
+
+}  // namespace
+
+bool DrmDisplay::query_outputs(const std::string& device, std::vector<CardInfo>* cards,
+                               std::string* err) {
+    cards->clear();
+    std::vector<std::string> candidates;
+    if (!device.empty()) {
+        candidates.push_back(device);
+    } else {
+        for (int i = 0; i < 8; ++i) candidates.push_back("/dev/dri/card" + std::to_string(i));
+    }
+
+    std::string last_error = "no DRM device found under /dev/dri";
+    bool selected_one = false;  // the first usable output overall is the one init() uses
+    for (const std::string& path : candidates) {
+        const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            if (errno != ENOENT) last_error = path + ": open: " + std::strerror(errno);
+            continue;
+        }
+        Resources res;
+        if (!get_resources(fd, res)) {  // not a KMS device (e.g. a render-only node)
+            ::close(fd);
+            continue;
+        }
+
+        CardInfo card;
+        card.path = path;
+        for (uint32_t id : res.connectors) {
+            ConnectorInfo ci;
+            if (!get_connector(fd, id, ci)) continue;
+            OutputInfo out;
+            out.connector = connector_name(ci.type, ci.type_id);
+            out.connected = (ci.connection == kConnectorConnected);
+            for (const drm_mode_modeinfo& m : ci.modes) out.modes.push_back(to_output_mode(m));
+
+            // What is on it right now: connector -> encoder -> CRTC -> mode.
+            if (ci.encoder_id != 0) {
+                drm_mode_get_encoder e;
+                if (get_encoder(fd, ci.encoder_id, e) && e.crtc_id != 0) {
+                    drm_mode_crtc crtc;
+                    std::memset(&crtc, 0, sizeof(crtc));
+                    crtc.crtc_id = e.crtc_id;
+                    if (drm_ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc) == 0 && crtc.mode_valid) {
+                        out.has_current = true;
+                        out.current = to_output_mode(crtc.mode);
+                    }
+                }
+            }
+
+            // The same rule as open_drm_card(): the first connected output with
+            // a mode, set to its preferred mode (else the first listed).
+            if (!selected_one && out.connected && !out.modes.empty()) {
+                out.selected = true;
+                out.used = out.modes[0];
+                for (const OutputMode& m : out.modes) {
+                    if (m.preferred) {
+                        out.used = m;
+                        break;
+                    }
+                }
+                selected_one = true;
+            }
+            card.outputs.push_back(std::move(out));
+        }
+        ::close(fd);
+        cards->push_back(std::move(card));
+    }
+
+    if (cards->empty()) {
+        if (err) *err = last_error;
+        return false;
+    }
+    return true;
+}
 
 DrmDisplay::DrmDisplay() = default;
 DrmDisplay::~DrmDisplay() { quit(); }

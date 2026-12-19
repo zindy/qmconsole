@@ -314,7 +314,7 @@ bool RfbTransport::copy_region(int x, int y, int w, int h, std::vector<uint32_t>
     const size_t fwu = static_cast<size_t>(fi_.width);
     const size_t xu = static_cast<size_t>(x);
     const size_t yu = static_cast<size_t>(y);
-    out.assign(wu * hu, 0xFF000000u);
+    out.resize(wu * hu);  // every pixel is written below; no need to pre-fill
     for (size_t row = 0; row < hu; ++row) {
         const size_t src = (yu + row) * fwu + xu;
         const size_t dst = row * wu;
@@ -635,13 +635,14 @@ bool RfbTransport::handshake(const TransportOptions& opt, std::string* err) {
         *err = "implausible ServerInit name length";
         return false;
     }
+    std::string server_name;
     if (name_len > 0) {
-        std::string name(name_len, '\0');
-        if (read_all(&name[0], name_len, t) != Rd::Ok) {
+        server_name.assign(name_len, '\0');
+        if (read_all(&server_name[0], name_len, t) != Rd::Ok) {
             *err = "proxy closed during ServerInit name";
             return false;
         }
-        if (verbose_) fprintf(stderr, "[qmconsole] guest VNC name: %s\n", name.c_str());
+        if (verbose_) fprintf(stderr, "[qmconsole] guest VNC name: %s\n", server_name.c_str());
     }
     const int sw = get_u16(sinit);
     const int sh = get_u16(sinit + 2);
@@ -685,6 +686,7 @@ bool RfbTransport::handshake(const TransportOptions& opt, std::string* err) {
     // shifts/maxima we just advertised, whatever the guest itself used.
     {
         std::lock_guard<std::mutex> lk(fb_mutex_);
+        fi_.name = server_name;
         fi_.width = sw;
         fi_.height = sh;
         fi_.bpp = 32;
@@ -932,14 +934,31 @@ void RfbTransport::store_raw(const uint8_t* px, size_t px_bytes, int w, int h, i
     const size_t wu = static_cast<size_t>(w);
     const size_t skip_x = static_cast<size_t>(cx - x);
     const size_t skip_y = static_cast<size_t>(cy - y);
+
+    // The format we ask the server for (see send_set_pixel_format) is 32-bit
+    // little-endian xRGB, which is exactly our ARGB8888 mirror but for the
+    // unused top byte: a row copy and a forced alpha, which the compiler turns
+    // into a few vector instructions. The general per-pixel conversion below
+    // is about 20x slower and only there for any other format.
+    const bool xrgb8888 =
+        __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && nb == 4 && !fi_.big_endian &&
+        fi_.true_colour && fi_.red_max == 255 && fi_.green_max == 255 &&
+        fi_.blue_max == 255 && fi_.red_shift == 16 && fi_.green_shift == 8 &&
+        fi_.blue_shift == 0;
+
     for (int row = 0; row < ch; ++row) {
         const size_t row_off = ((skip_y + static_cast<size_t>(row)) * wu + skip_x) * nbu;
         const uint8_t* src = px + row_off;
         uint32_t* dst = fb_.data() + (static_cast<size_t>(cy + row) *
                                       static_cast<size_t>(fi_.width) +
                                       static_cast<size_t>(cx));
-        for (int col = 0; col < cw; ++col) {
-            dst[col] = expand_pixel(src + static_cast<size_t>(col) * nbu);
+        if (xrgb8888) {
+            std::memcpy(dst, src, static_cast<size_t>(cw) * sizeof(uint32_t));
+            for (int col = 0; col < cw; ++col) dst[col] |= 0xFF000000u;
+        } else {
+            for (int col = 0; col < cw; ++col) {
+                dst[col] = expand_pixel(src + static_cast<size_t>(col) * nbu);
+            }
         }
     }
     mark_dirty_locked(cx, cy, cw, ch);
@@ -1055,9 +1074,9 @@ void RfbTransport::handle_fb_update(uint16_t x, uint16_t y, uint16_t w, uint16_t
     switch (encoding) {
         case ENC_RAW: {
             const size_t need = static_cast<size_t>(w) * h * static_cast<size_t>(nb);
-            std::vector<uint8_t> buf(need);
-            if (read_all(buf.data(), need, 30000) != Rd::Ok) return;
-            store_raw(buf.data(), need, w, h, x, y);
+            if (raw_buf_.size() < need) raw_buf_.resize(need);  // only ever grows
+            if (read_all(raw_buf_.data(), need, 30000) != Rd::Ok) return;
+            store_raw(raw_buf_.data(), need, w, h, x, y);
             stat_raw_.fetch_add(1, std::memory_order_relaxed);
             stat_raw_pixels_.fetch_add(static_cast<uint64_t>(w) * h, std::memory_order_relaxed);
             break;

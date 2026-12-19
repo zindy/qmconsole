@@ -35,6 +35,25 @@ struct DisplayOptions {
     bool verbose = false;        // trace display set-up decisions on stderr
 };
 
+// What the display hardware offers, for `--query`.
+struct OutputMode {
+    int width = 0, height = 0, refresh = 0;
+    bool preferred = false;
+};
+struct OutputInfo {
+    std::string connector;          // e.g. "HDMI-A-1", "VGA-1"
+    bool connected = false;
+    std::vector<OutputMode> modes;  // as the kernel lists them (preferred first, usually)
+    bool has_current = false;       // the output is being driven right now
+    OutputMode current;
+    bool selected = false;          // the output qmconsole would use
+    OutputMode used;                // ...and the mode it would set (the preferred one)
+};
+struct CardInfo {
+    std::string path;               // e.g. "/dev/dri/card0"
+    std::vector<OutputInfo> outputs;
+};
+
 class DrmDisplay {
 public:
     DrmDisplay();
@@ -45,6 +64,12 @@ public:
     // Brings up the output. For DRM this takes over the screen (and puts the
     // VT in graphics mode so the kernel console stops drawing and blanking).
     bool init(const DisplayOptions& opt, std::string* err);
+
+    // Lists the outputs of the DRM device(s) and which one init() would pick,
+    // without taking anything over: no DRM master, no mode set, no VT change.
+    // `device` empty = every /dev/dri/cardN. False (with *err) if none can be read.
+    static bool query_outputs(const std::string& device, std::vector<CardInfo>* cards,
+                              std::string* err);
 
     // Gives the screen back: restores the previous mode and VT state.
     void quit();

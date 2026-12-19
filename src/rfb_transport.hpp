@@ -28,6 +28,7 @@ struct FramebufferInfo {
     bool true_colour = true;  // false => palette (SetColourMapEntries) mode
     uint8_t red_max = 255, green_max = 255, blue_max = 255;
     uint8_t red_shift = 16, green_shift = 8, blue_shift = 0;
+    std::string name;         // the guest's desktop name from ServerInit, e.g. "QEMU (vmname)"
     bool valid() const { return width > 0 && height > 0; }
 };
 
@@ -101,6 +102,12 @@ public:
     // What the guest's pointing device is, as QEMU reports it (pseudo-encoding
     // "pointer type change"): 1 = absolute (a USB tablet), 0 = relative (a
     // plain mouse), -1 = not reported (an older server, or not yet).
+    // The geometry and name the guest reported (cheap: no pixels are copied).
+    FramebufferInfo info() const {
+        std::lock_guard<std::mutex> lk(fb_mutex_);
+        return fi_;
+    }
+
     int pointer_mode() const { return pointer_mode_.load(std::memory_order_relaxed); }
 
     // Full framebuffer snapshot (used for the very first upload).
@@ -150,6 +157,11 @@ private:
     // LC_PVE_TICKET (which sets it on the VM's VNC server) and used to answer
     // the VNC-auth challenge. Never logged, never stored.
     std::string ticket_;
+
+    // Staging area for one Raw rectangle, kept between rectangles: a 4K frame
+    // is 33 MB, and a fresh zero-filled allocation per update costs as much as
+    // decoding it. Touched by the I/O thread only.
+    std::vector<uint8_t> raw_buf_;
 
     std::atomic<int> pointer_mode_{-1};
     std::atomic<uint64_t> stat_updates_{0}, stat_rects_{0}, stat_raw_{0}, stat_copy_{0},

@@ -14,9 +14,14 @@ import argparse
 import os
 import socket
 import struct
+import time
 import sys
 
 W, H = 640, 480
+# QMSTUB_SIZE=WxH: a guest of another size (for benchmarking large screens).
+if os.environ.get("QMSTUB_SIZE"):
+    W, H = (int(v) for v in os.environ["QMSTUB_SIZE"].split("x"))
+_bench_frame = None
 
 logf = None
 rect_limit = 0
@@ -146,6 +151,14 @@ def handshake():
 
 
 def send_raw():
+    global _bench_frame
+    if os.environ.get("QMSTUB_BENCH"):
+        # Benchmark: build one frame once, then resend it as fast as asked.
+        if _bench_frame is None:
+            _bench_frame = (struct.pack(">BxH", 0, 1) + struct.pack(">HHHHI", 0, 0, W, H, 0)
+                            + b"\xff\x80\x20\x00" * (W * H))
+        emit(_bench_frame)
+        return
     # 32bpp BGRX, little-endian -- the layout QEMU hands the local proxy.
     rows = []
     for y in range(H):
@@ -270,7 +283,7 @@ def main():
                 # Once the bound is hit we stop answering but keep draining,
                 # so the session ends when the *client* closes: EOF, not a kill.
                 if not limit_hit:
-                    if rect % 2 == 0:
+                    if rect % 2 == 0 or os.environ.get("QMSTUB_ALL_RAW"):
                         send_raw()
                     elif "QMSTUB_BLOCK" in os.environ:
                         send_block()
@@ -309,6 +322,7 @@ def main():
     except EOFError as exc:
         log("eof:%s" % exc)
 
+    log("stub_cpu:%.3f" % time.process_time())
     log("exit")
     if logf is not None:
         logf.close()

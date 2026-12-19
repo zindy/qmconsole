@@ -116,6 +116,8 @@ void print_usage(const char* prog) {
                  "      --dump FILE      with --display null: write the final screen as a PPM\n"
                  "      --test-pattern   show colour bars for 2 s before the guest (proves the\n"
                  "                       display path works, independent of the VM)\n"
+                 "      --query          print the local display's size and, if a <vmid> is given, the\n"
+                 "                       size of that VM's console; does not take over the screen\n"
                  "      --kiosk          never leave: the escape chord goes to the guest, and when\n"
                  "                       the connection to the VM ends (reboot, stop, proxy exit)\n"
                  "                       the last picture stays, dimmed, while it reconnects.\n"
@@ -141,6 +143,8 @@ int main(int argc, char** argv) {
     bool show_cursor = false;
     bool test_pattern = false;
     bool kiosk = false;
+    bool query = false;
+    bool have_vmid = true;
     int retry_max_ms = 15000;
     topt.handshake_timeout_ms = 15000;
 
@@ -157,6 +161,7 @@ int main(int argc, char** argv) {
         {"dump", required_argument, nullptr, 7},
         {"test-pattern", no_argument, nullptr, 8},
         {"kiosk", no_argument, nullptr, 9},
+        {"query", no_argument, nullptr, 11},
         {"retry-max", required_argument, nullptr, 10},
         {"verbose", no_argument, nullptr, 'v'},
         {"help", no_argument, nullptr, 'h'},
@@ -223,6 +228,9 @@ int main(int argc, char** argv) {
             case 9:
                 kiosk = true;
                 break;
+            case 11:
+                query = true;
+                break;
             case 10:
                 retry_max_ms = std::atoi(optarg) * 1000;
                 if (retry_max_ms < 1000) retry_max_ms = 1000;
@@ -242,37 +250,42 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (optind >= argc) {
+    const char* vmid_arg = nullptr;
+    if (optind < argc) {
+        vmid_arg = argv[optind++];
+    } else if (query) {
+        have_vmid = false;  // --query on its own: just the local display
+    } else {
         std::fprintf(stderr, "%s: missing <vmid>\n", prog);
         print_usage(prog);
         return 2;
     }
-    const char* vmid_arg = argv[optind++];
     if (optind < argc) {
         std::fprintf(stderr, "%s: unexpected argument '%s'\n", prog, argv[optind]);
         return 2;
     }
-    if (vmid_arg[0] == '\0') {
-        std::fprintf(stderr, "%s: empty <vmid>\n", prog);
-        return 2;
-    }
-    for (const char* p = vmid_arg; *p; ++p) {
-        if (*p < '0' || *p > '9') {
-            std::fprintf(stderr, "%s: <vmid> must be numeric, got '%s'\n", prog,
-                         vmid_arg);
+    if (have_vmid) {
+        if (vmid_arg[0] == '\0') {
+            std::fprintf(stderr, "%s: empty <vmid>\n", prog);
             return 2;
         }
+        for (const char* p = vmid_arg; *p; ++p) {
+            if (*p < '0' || *p > '9') {
+                std::fprintf(stderr, "%s: <vmid> must be numeric, got '%s'\n", prog,
+                             vmid_arg);
+                return 2;
+            }
+        }
+        errno = 0;
+        const long parsed = std::strtol(vmid_arg, nullptr, 10);
+        if (errno != 0 || parsed <= 0 || parsed > 2147483647L) {
+            std::fprintf(stderr, "%s: <vmid> out of range: '%s'\n", prog, vmid_arg);
+            return 2;
+        }
+        vmid = parsed;
     }
-    errno = 0;
-    const long parsed = std::strtol(vmid_arg, nullptr, 10);
-    if (errno != 0 || parsed <= 0 || parsed > 2147483647L) {
-        std::fprintf(stderr, "%s: <vmid> out of range: '%s'\n", prog, vmid_arg);
-        return 2;
-    }
-    vmid = parsed;
-    dopt.cursor_visible = show_cursor;
-
     install_signal_handlers();
+    dopt.cursor_visible = show_cursor;
 
     AppState state;
     std::unique_ptr<RfbTransport> rfb_owner;
@@ -338,6 +351,99 @@ int main(int argc, char** argv) {
         rfb = rfb_owner.get();
         return true;
     };
+
+    // --query: report sizes and leave; nothing is taken over.
+    if (query) {
+        int rc = 0;
+        int disp_w = 0, disp_h = 0;  // the output qmconsole would use
+
+        auto mode_str = [](const OutputMode& m) {
+            char b[40];
+            std::snprintf(b, sizeof(b), "%dx%d@%dHz", m.width, m.height, m.refresh);
+            return std::string(b);
+        };
+
+        if (dopt.backend == DisplayOptions::Backend::Null) {
+            disp_w = dopt.null_width;
+            disp_h = dopt.null_height;
+            std::printf("local display: null display %dx%d\n", disp_w, disp_h);
+        } else {
+            std::vector<CardInfo> cards;
+            std::string qerr;
+            if (!DrmDisplay::query_outputs(dopt.device, &cards, &qerr)) {
+                std::fprintf(stderr, "%s: local display: %s\n", prog, qerr.c_str());
+                if (!have_vmid) return 1;
+                rc = 1;
+            } else {
+                for (const CardInfo& card : cards) {
+                    std::printf("local display %s:\n", card.path.c_str());
+                    for (const OutputInfo& out : card.outputs) {
+                        std::printf("  %s: %s", out.connector.c_str(),
+                                    out.connected ? "connected" : "not connected");
+                        if (out.connected && !out.modes.empty()) {
+                            const OutputMode* pref = &out.modes[0];
+                            for (const OutputMode& m : out.modes) {
+                                if (m.preferred) {
+                                    pref = &m;
+                                    break;
+                                }
+                            }
+                            std::printf(", preferred %s", mode_str(*pref).c_str());
+                            if (out.has_current) {
+                                std::printf(", showing %s", mode_str(out.current).c_str());
+                            }
+                            std::printf(", %zu mode%s", out.modes.size(),
+                                        out.modes.size() == 1 ? "" : "s");
+                        }
+                        if (out.selected) std::printf("   <- qmconsole would use this");
+                        std::printf("\n");
+                        if (topt.verbose && out.connected) {
+                            std::printf("      modes:");
+                            for (const OutputMode& m : out.modes) {
+                                std::printf(" %s", mode_str(m).c_str());
+                            }
+                            std::printf("\n");
+                        }
+                        if (out.selected) {
+                            disp_w = out.used.width;
+                            disp_h = out.used.height;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (have_vmid) {
+            std::string why;
+            if (!connect_session(&why)) {
+                std::fprintf(stderr, "%s: %s\n", prog, why.c_str());
+                return 1;
+            }
+            const FramebufferInfo fi = rfb->info();
+            std::printf("vm %ld console: %dx%d", vmid, fi.width, fi.height);
+            if (!fi.name.empty()) std::printf("  (\"%s\")", fi.name.c_str());
+            std::printf("\n");
+            if (disp_w > 0 && disp_h > 0) {
+                const char* how =
+                    (fi.width == disp_w && fi.height == disp_h)
+                        ? "the same size as the display: --scale native shows it 1:1, nothing "
+                          "cropped or bordered"
+                    : (fi.width <= disp_w && fi.height <= disp_h)
+                        ? "smaller than the display: --scale native centres it with a black "
+                          "border; fit and fill scale it up"
+                    : (fi.width >= disp_w && fi.height >= disp_h)
+                        ? "larger than the display: --scale native shows part of it and pans at "
+                          "the screen edges; fit scales it down"
+                        : "a different shape from the display: fit letterboxes it; native "
+                          "centres one direction and pans the other";
+                std::printf("  %s\n", how);
+            }
+            rfb->stop();
+            for (int i = 0; i < 50 && !rfb->reap_child(); ++i) usleep(10 * 1000);
+        }
+        std::fflush(stdout);
+        return rc;
+    }
 
     // Take over the screen only once the proxy handshake has succeeded. A proxy
     // that fails to start (VM not running, bad credentials, qm missing) then
@@ -421,10 +527,10 @@ int main(int argc, char** argv) {
 
     // Uploads whatever the I/O thread produced. One update per dirty rect;
     // pixels come straight out of the mirrored framebuffer.
+    std::vector<uint32_t> rect;  // reused: a full 4K update is 33 MB
     auto paint_pending = [&]() -> bool {
         bool painted = false;
         Update u;
-        std::vector<uint32_t> rect;
         while (rfb && rfb->take_update(u)) {
             if (u.empty()) continue;
             if (!rfb->copy_region(u.x, u.y, u.w, u.h, rect)) break;

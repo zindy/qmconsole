@@ -186,6 +186,39 @@ for mode in absolute relative; do
   fi
 done
 
+echo "== --query: sizes of the local display and of the VM's console =="
+q() { # q <display WxH> -> stdout in $WORK/q.out, rc in qrc
+  timeout 20 "$BIN" --query --display null:"$1" 101 --qm "$STUB" >"$WORK/q.out" 2>"$WORK/q.err"
+  qrc=$?
+}
+q 1024x768
+[ "$qrc" -eq 0 ] && grep -q "local display: null display 1024x768" "$WORK/q.out" \
+  && grep -q 'vm 101 console: 640x480  ("stub-vm")' "$WORK/q.out" \
+  && pass "reports the display and the VM's console size and name" \
+  || bad "query output wrong: $(tr '\n' '|' < "$WORK/q.out")"
+grep -q "smaller than the display" "$WORK/q.out" && pass "guest smaller than the display" \
+  || bad "no 'smaller' verdict"
+q 640x480;  grep -q "the same size as the display" "$WORK/q.out" && pass "guest the same size as the display" \
+  || bad "no 'same size' verdict"
+q 320x240;  grep -q "larger than the display" "$WORK/q.out" && pass "guest larger than the display" \
+  || bad "no 'larger' verdict"
+q 800x300;  grep -q "a different shape from the display" "$WORK/q.out" && pass "guest of a different shape" \
+  || bad "no 'different shape' verdict"
+# It only reports: no frames painted, nothing left running.
+[ "$(grep -c . "$WORK/q.out")" -eq 3 ] && pass "prints three lines and exits" || bad "unexpected output length"
+timeout 20 "$BIN" --query --display null:1280x800 >"$WORK/q.out" 2>&1
+[ $? -eq 0 ] && [ "$(cat "$WORK/q.out")" = "local display: null display 1280x800" ] \
+  && pass "--query without a <vmid> reports only the display" \
+  || bad "--query alone: $(cat "$WORK/q.out")"
+timeout 20 "$BIN" --query --display null:640x480 101 --qm /bin/false >"$WORK/q.out" 2>"$WORK/q.err"
+[ $? -eq 1 ] && grep -q "could not attach to vm 101" "$WORK/q.err" \
+  && pass "an unreachable VM is an error (exit 1, with the cause)" \
+  || bad "unreachable VM not reported"
+timeout 20 "$BIN" --query --display null:640x480 abc >/dev/null 2>&1
+[ $? -eq 2 ] && pass "a bad <vmid> is still rejected with --query" || bad "bad vmid accepted with --query"
+timeout 20 "$BIN" --display null:640x480 >/dev/null 2>&1
+[ $? -eq 2 ] && pass "without --query a <vmid> is still required" || bad "missing vmid not rejected"
+
 echo "== kiosk: it never leaves, and it reconnects =="
 # A kiosk stopped only by the timeout (rc 124) proves it did not quit by itself.
 # --retry-max 1 keeps the retry delay at one second so the test stays short.
